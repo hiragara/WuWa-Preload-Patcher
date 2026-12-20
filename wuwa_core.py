@@ -11,6 +11,8 @@ Target version = OriginResource.json of every pack. Each target file comes from:
 import hashlib
 import json
 import os
+import re
+import sqlite3
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,11 @@ from pathlib import Path
 
 BUF = 8 * 1024 * 1024
 STATE_NAME = ".preload_apply_state.json"
+SAVED = Path("Client") / "Saved"
+DEVICE_DB = SAVED / "DeviceSaved" / "DeviceStorage.db"
+GAME_EXES = ("Client-Win64-Shipping.exe", "Wuthering Waves.exe")
+VER_RE = re.compile(r"^\d+\.\d+(\.\d+)*$")
+CLEAN_EXTRA_KEYS = ("PatchVersion", "LauncherPatchVersion", "PatchP4Version")
 NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -73,6 +80,71 @@ def dir_size(path):
             except OSError:
                 pass
     return total
+
+
+def ver_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return None
+
+
+def is_game_running():
+    if sys.platform != "win32":
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW).stdout
+        text = out.decode("utf-8", "replace").lower()
+        return any(f'"{exe.lower()}"' in text for exe in GAME_EXES)
+    except OSError:
+        return False
+
+
+def plan_clean(game):
+    """What 'Clean client data' would remove: hotpatch records and resource folders newer than the
+    installed version (left behind when a newer client ran and the game was rolled back)."""
+    game = Path(game)
+    installed = read_installed_version(game)
+    base = (ver_tuple(installed) or (0, 0))[:2]
+    plan = {"installed": installed, "keys": [], "dirs": [], "bytes": 0, "db": None}
+
+    def newer(v):
+        t = ver_tuple(v)
+        return t is not None and t[:2] > base
+
+    db = game / DEVICE_DB
+    if db.is_file():
+        plan["db"] = str(db)
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            rows = con.execute("select key, value from LocalStorage").fetchall()
+        except sqlite3.DatabaseError:
+            rows = []
+        finally:
+            con.close()
+        vals = {}
+        for k, v in rows:
+            try:
+                vals[k] = json.loads(v)
+            except (ValueError, TypeError):
+                vals[k] = v
+        for k, v in vals.items():
+            if isinstance(v, str) and VER_RE.match(v) and newer(v):
+                plan["keys"].append(k)
+        if any(k in plan["keys"] for k in ("PatchVersion", "LauncherPatchVersion")):
+            plan["keys"] += [k for k in CLEAN_EXTRA_KEYS if k in vals and k not in plan["keys"]]
+
+    res = game / SAVED / "Resources"
+    if res.is_dir():
+        cands = [d for d in res.iterdir() if d.is_dir() and newer(d.name)]
+        video = res / "Video"
+        if video.is_dir():
+            cands += [d for d in video.rglob("*") if d.is_dir() and newer(d.name)]
+        for d in cands:
+            plan["dirs"].append(str(d))
+            plan["bytes"] += dir_size(d)
+    return plan
 
 
 def find_launcher_hpatchz(game):
@@ -534,9 +606,16 @@ class Engine:
         local_cfg = load_json(local_cfg_p)
         self.log("head", f"In-place patch {from_ver} → {ver}")
 
+        if is_game_running():
+            raise PatchError("close the game first")
         bdir = game / f"_preload_backup_{from_ver}_to_{ver}" if opt.backup else None
         work_root = game / ".patch_tmp"
         state = State(game / STATE_NAME)
+        prev = state.data.get("target")
+        if prev and prev != f"{from_ver}->{ver}":
+            raise PatchError(f"an unfinished patch ({prev}) is in this folder, but the game is now {from_ver}. "
+                             f"Use Restore, or delete {STATE_NAME} and .patch_tmp from the game folder")
+        state.data["target"] = f"{from_ver}->{ver}"
         if bdir:
             bdir.mkdir(exist_ok=True)
             state.backup_log = bdir / "backup_log.json"
@@ -548,6 +627,7 @@ class Engine:
             cfgdir = game / "launcherDownloadConfig"
             if cfgdir.is_dir() and not (bdir / "launcherDownloadConfig").exists():
                 shutil.copytree(cfgdir, bdir / "launcherDownloadConfig")
+            self.snapshot_client_state(game, bdir, from_ver)
             self.log("info", f"backup: {bdir}")
 
         def put(dest, src_path, move):
@@ -641,6 +721,102 @@ class Engine:
         (game / STATE_NAME).unlink(missing_ok=True)
         self.progress({"stage": "done", "overall": 1.0})
         self.log("ok", f"Finished: game is now {ver}" + (f" · backup in {bdir.name}" if bdir else ""))
+        self.log("warn", "Don't launch the game until the update is live — a newer client rewrites its "
+                         "hotpatch data. If you did, use Restore or Clean client data.")
+
+    # -------------------------------------------------- client state
+    def snapshot_client_state(self, game, bdir, from_ver):
+        """Back up what the game client itself keeps per version: DeviceStorage.db (hotpatch records)
+        and Client/Saved/Resources/<old version> (hotpatch, voices, optional packs). Hardlinks, no space."""
+        snap = bdir / "_client_state"
+        n = 0
+        db = game / DEVICE_DB
+        for f in (db, db.with_name(db.name + "-journal")):
+            t = snap / "DeviceSaved" / f.name
+            if f.is_file() and not t.exists():
+                t.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, t)
+                n += 1
+        rdir = game / SAVED / "Resources" / from_ver
+        sdir = snap / "Resources" / from_ver
+        if rdir.is_dir() and not sdir.exists():
+            for root, _, files in os.walk(rdir):
+                for name in files:
+                    self.check_cancel()
+                    src = Path(root) / name
+                    self.link_or_copy(src, sdir / src.relative_to(rdir), True)
+                    n += 1
+        self.log("info", f"client state backed up ({n} files: DeviceStorage.db, Saved/Resources/{from_ver})")
+
+    def restore_client_state(self, game, bdir, from_ver, to_ver):
+        snap = bdir / "_client_state"
+        if not snap.is_dir():
+            self.log("warn", "this backup has no client state (made by an older version) — "
+                             "if the game hangs on 'Analyzing patch resources', use Clean client data")
+            return
+        db = game / DEVICE_DB
+        journal = db.with_name(db.name + "-journal")
+        sdb = snap / "DeviceSaved" / db.name
+        if sdb.is_file():
+            db.parent.mkdir(parents=True, exist_ok=True)
+            if journal.exists():
+                journal.unlink()
+            os.replace(sdb, db)
+            sj = snap / "DeviceSaved" / journal.name
+            if sj.is_file():
+                os.replace(sj, journal)
+        n = 0
+        sres = snap / "Resources"
+        if sres.is_dir():
+            for root, _, files in os.walk(sres):
+                for name in files:
+                    f = Path(root) / name
+                    t = game / SAVED / "Resources" / f.relative_to(sres)
+                    if t.is_file() and t.stat().st_size == f.stat().st_size:
+                        continue
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    if t.exists():
+                        t.unlink()
+                    os.replace(f, t)
+                    n += 1
+        # folders the newer client created for itself
+        res = game / SAVED / "Resources"
+        removed = []
+        for d in [res / to_ver] + ([p for p in (res / "Video").rglob(to_ver) if p.is_dir()]
+                                   if (res / "Video").is_dir() else []):
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+                removed.append(d.relative_to(game).as_posix())
+        self.log("info", f"client state restored: DeviceStorage.db, {n} files in Saved/Resources"
+                         + (f", removed {', '.join(removed)}" if removed else ""))
+
+    def clean_client_state(self, game):
+        game = Path(game)
+        if is_game_running():
+            raise PatchError("close the game first")
+        plan = plan_clean(game)
+        self.log("head", f"Cleaning client data newer than {plan['installed']}")
+        if plan["keys"]:
+            db = Path(plan["db"])
+            bak = db.with_name(f"{db.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+            shutil.copy2(db, bak)
+            con = sqlite3.connect(str(db))
+            try:
+                con.executemany("delete from LocalStorage where key = ?", [(k,) for k in plan["keys"]])
+                con.commit()
+            finally:
+                con.close()
+            self.log("info", f"DeviceStorage.db: removed {len(plan['keys'])} records "
+                             f"(e.g. {', '.join(plan['keys'][:4])}) · backup {bak.name}")
+        for d in plan["dirs"]:
+            self.check_cancel()
+            shutil.rmtree(d, ignore_errors=True)
+            self.log("dim", f"removed {Path(d).relative_to(game).as_posix()}")
+        if not plan["keys"] and not plan["dirs"]:
+            self.log("ok", "nothing to clean — client data matches the installed version")
+        else:
+            self.log("ok", f"Cleaned. Start the game: it will re-download the {plan['installed']} hotpatch.")
+        self.progress({"stage": "done", "overall": 1.0})
 
     # -------------------------------------------------- restore
     def restore(self, game):
@@ -649,6 +825,8 @@ class Engine:
         if not cands:
             raise PatchError("no backup found in the game folder")
         bdir = cands[-1]
+        if is_game_running():
+            raise PatchError("close the game first")
         blog = load_json(bdir / "backup_log.json")
         self.log("head", f"Restoring {blog.get('to', '?')} → {blog.get('from', '?')} from {bdir.name}")
         for dest in blog["added"]:
@@ -674,6 +852,7 @@ class Engine:
                 shutil.copy2(bdir / name, game / name)
         if (bdir / "launcherDownloadConfig").is_dir():
             shutil.copytree(bdir / "launcherDownloadConfig", game / "launcherDownloadConfig", dirs_exist_ok=True)
+        self.restore_client_state(game, bdir, blog.get("from", "?"), blog.get("to", "?"))
         shutil.rmtree(bdir)
         (game / STATE_NAME).unlink(missing_ok=True)
         shutil.rmtree(game / ".patch_tmp", ignore_errors=True)

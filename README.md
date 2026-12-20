@@ -8,6 +8,11 @@
 > **You can't play after patching until the update goes live.** The patched client is the new version,
 > and the servers won't accept it until the maintenance is over. If you want to keep playing,
 > use **Separate folder** mode, or **Restore** (in-place mode with backup) to go back.
+>
+> **Don't launch the patched game before the update is live.** The newer client rewrites its own hotpatch
+> data (`Client\Saved\DeviceSaved\DeviceStorage.db`, `Client\Saved\Resources\<version>`). Roll back
+> with **Restore**, not the launcher's Repair — Repair doesn't touch that data, and the old client then
+> hangs on *Analyzing patch resources*. If that already happened, use **Clean client data**.
 
 ## What it does
 
@@ -67,8 +72,21 @@ Hover over an option in the app for a full explanation.
 
 ## Restore
 
-In in-place mode with **Backup** on, **RESTORE** puts the old files back, removes the added ones and
-restores the launcher config. The game returns to the previous version.
+In in-place mode with **Backup** on, **RESTORE** returns the game to the previous version:
+
+- puts the replaced/deleted game files back and removes the added ones;
+- restores `LocalGameResources.json` and the launcher config;
+- restores the game's own client data: `DeviceStorage.db` and `Client\Saved\Resources\<old version>`
+  (hotpatch, voice packs, optional packs — snapshotted with hardlinks, no extra space);
+- removes `Client\Saved\Resources\<new version>` that a newer client may have created.
+
+## Clean client data
+
+**CLEAN CLIENT DATA** (Options panel) is for when the game was rolled back some other way (launcher Repair,
+manual copy) and now hangs on **Analyzing patch resources**. It removes from `DeviceStorage.db` only the
+hotpatch records newer than the installed version (the database is backed up as
+`DeviceStorage.db.bak-<date>`), and deletes `Client\Saved\Resources\<newer version>` folders. You get
+a confirmation with the exact list first. The game then re-downloads its own hotpatch on the next start.
 
 ## When the update goes live
 
@@ -85,6 +103,9 @@ restores the launcher config. The game returns to the previous version.
 | `source file has wrong size` | The game is modified or a different version. Repair the game in the launcher. |
 | Stopped / crashed in the middle | Just click **PATCH** again — finished groups are skipped. |
 | A large file looks "stuck" | Big paks (5–20 GB) take a few minutes each; watch the second progress bar. |
+| Game hangs on *Analyzing patch resources* after a rollback | Close the game, click **Clean client data**, start the game again. |
+| `an unfinished patch … is in this folder` | A previous patch was interrupted and the game was changed since. Use **Restore**, or delete `.preload_apply_state.json` and `.patch_tmp`. |
+| `close the game first` | The game is running — close it (and the launcher) and try again. |
 
 ## Build from source
 

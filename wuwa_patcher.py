@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, QThread, Signal, QTimer, QPointF, QRectF, QSize
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTextCursor,
                            QGuiApplication, QPolygonF)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+                               QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
                                QSizeGrip, QVBoxLayout, QWidget, QToolButton, QSizePolicy)
 
 import wuwa_core as core
@@ -97,6 +97,12 @@ def stylesheet(check_svg):
     return f"""
     QWidget {{ color: {TEXT}; background: transparent; }}
     QToolTip {{ background: {PANEL2}; color: {TEXT}; border: 1px solid {ACC}; padding: 8px 10px; }}
+    QMessageBox, QDialog {{ background: {PANEL}; }}
+    QMessageBox QLabel {{ color: {TEXT}; }}
+    QMessageBox QPushButton {{ min-width: 90px; }}
+    QPushButton#Clean {{ background: transparent; border: 1px solid {LINE2}; color: {TEXT}; padding: 4px 14px; }}
+    QPushButton#Clean:hover {{ border-color: {WARN}; color: {WARN}; }}
+    QPushButton#Clean:disabled {{ color: {DIM}; border-color: {LINE}; }}
 
     QLineEdit {{
         background: #0f1012; border: 1px solid {LINE}; border-radius: 6px; padding: 7px 10px;
@@ -432,6 +438,8 @@ class Worker(QThread):
                 eng.run(self.opt)
             elif self.action == "restore":
                 eng.restore(self.opt.game)
+            elif self.action == "clean":
+                eng.clean_client_state(self.opt.game)
             self.finished_ok.emit(True, "")
         except core.Cancelled:
             self.finished_ok.emit(False, "stopped by user — run again to resume")
@@ -560,6 +568,20 @@ class MainWindow(QMainWindow):
         self.lbl_mode.setStyleSheet(f"color:{MUTED};")
         left.addWidget(self.lbl_mode)
         left.addStretch(1)
+        self.btn_clean = QPushButton("CLEAN CLIENT DATA\n(stuck on “Analyzing patch resources”?)")
+        self.btn_clean.setObjectName("Clean")
+        self.btn_clean.setFont(ui_font(8, QFont.DemiBold, 0.8))
+        self.btn_clean.setFixedHeight(40)
+        self.btn_clean.setCursor(Qt.PointingHandCursor)
+        self.btn_clean.setToolTip(tip(
+            "Clean client data",
+            "For when the game was rolled back with the launcher's Repair instead of <b>Restore</b>, and now "
+            "hangs on <i>Analyzing patch resources</i>. A newer client leaves its hotpatch versions in "
+            "<i>Client\\Saved\\DeviceSaved\\DeviceStorage.db</i> and its resources in "
+            "<i>Client\\Saved\\Resources\\&lt;newer version&gt;</i>; the older client then tries to "
+            "\"revert\" them and gets stuck. This removes only records and folders <b>newer than the installed "
+            "version</b> (the database is backed up first). The game then re-downloads its own hotpatch."))
+        left.addWidget(self.btn_clean)
         sep = QFrame()
         sep.setFixedWidth(1)
         sep.setStyleSheet(f"background:{LINE};")
@@ -599,7 +621,10 @@ class MainWindow(QMainWindow):
                                                "downloaded and show what will be patched. Changes nothing."))
         self.btn_restore = QPushButton("RESTORE")
         self.btn_restore.setToolTip(tip("Restore", "Undo an in-place patch using the backup folder: puts the "
-                                                   "old files back and restores the launcher config."))
+                                                   "old files back, restores the launcher config and the game's "
+                                                   "own hotpatch data (<i>DeviceStorage.db</i>, "
+                                                   "<i>Saved\\Resources\\&lt;old version&gt;</i>) and removes "
+                                                   "what the newer client created."))
         self.btn_patch = PatchButton("PATCH")
         for b in (self.btn_check, self.btn_restore):
             b.setFont(ui_font(9.5, QFont.DemiBold, 2))
@@ -646,6 +671,7 @@ class MainWindow(QMainWindow):
         self.btn_check.clicked.connect(lambda: self._start("check"))
         self.btn_patch.clicked.connect(self._patch_or_stop)
         self.btn_restore.clicked.connect(lambda: self._start("restore"))
+        self.btn_clean.clicked.connect(self._clean)
         self.ed_game.editingFinished.connect(self._game_changed)
         self.ed_hpatchz.editingFinished.connect(self._refresh)
         self.anim = QTimer(self)
@@ -754,12 +780,52 @@ class MainWindow(QMainWindow):
         else:
             self._start("patch")
 
+    def _ask(self, title, text):
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Warning)
+        box.setTextFormat(Qt.RichText)
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        return box.exec() == QMessageBox.Yes
+
+    def _clean(self):
+        game = self.ed_game.text().strip()
+        if not game or not Path(game).is_dir():
+            self.log("err", "game folder is not set")
+            return
+        try:
+            plan = core.plan_clean(game)
+        except Exception as e:  # noqa
+            self.log("err", f"can't read client data: {e}")
+            return
+        if not plan["keys"] and not plan["dirs"]:
+            self.log("ok", f"nothing to clean — client data matches the installed version {plan['installed']}")
+            return
+        dirs = "".join(f"<br>&nbsp;&nbsp;• {Path(d).relative_to(game).as_posix()}" for d in plan["dirs"][:8])
+        text = (f"Installed version: <b>{plan['installed']}</b><br><br>"
+                f"Remove <b>{len(plan['keys'])}</b> hotpatch records newer than it from DeviceStorage.db "
+                f"(a backup is made)")
+        if plan["dirs"]:
+            text += f"<br>and delete <b>{len(plan['dirs'])}</b> folders ({fmt_bytes(plan['bytes'])}):{dirs}"
+        text += "<br><br>Close the game first. Continue?"
+        if self._ask("Clean client data", text):
+            self._start("clean")
+
     def _start(self, action):
         opt = self._options()
+        if action == "patch" and opt.mode == "inplace" and not self._ask(
+                "In-place patch",
+                "The game will be patched to the new version and <b>won't be playable until the update "
+                "is live</b>.<br><br>Don't launch it before that — a newer client rewrites its hotpatch data. "
+                "To go back, use <b>Restore</b> (keep <i>Backup replaced files</i> on), not the launcher's Repair."
+                "<br><br>Continue?"):
+            return
         if not opt.game or not Path(opt.game).is_dir():
             self.log("err", "game folder is not set")
             return
-        if action != "restore" and not (Path(opt.preload) / "launcherDownloadConfig.json").is_file():
+        if action in ("check", "patch") and not (Path(opt.preload) / "launcherDownloadConfig.json").is_file():
             self.log("err", "no preload in the game folder (launcherDownload\\launcherDownloadConfig.json not found)")
             return
         self._save_settings()
@@ -772,7 +838,7 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _set_running(self, running, action=""):
-        for w in (self.btn_check, self.btn_restore, self.ed_game, self.ed_hpatchz,
+        for w in (self.btn_check, self.btn_restore, self.btn_clean, self.ed_game, self.ed_hpatchz,
                   self.btn_inplace, self.btn_tree):
             w.setEnabled(not running)
         for cb, _ in self.checks.values():
@@ -780,8 +846,9 @@ class MainWindow(QMainWindow):
         if running:
             self.btn_patch.setText("STOP")
             self.btn_patch.set_stop(True)
-            self.btn_patch.setEnabled(action != "check" and action != "restore")
-            self.lbl_stage.setText({"check": "CHECKING", "patch": "PATCHING", "restore": "RESTORING"}[action])
+            self.btn_patch.setEnabled(action == "patch")
+            self.lbl_stage.setText({"check": "CHECKING", "patch": "PATCHING", "restore": "RESTORING",
+                                    "clean": "CLEANING"}[action])
             self.lbl_detail.setText("")
             self.bar_all.set(0)
             self.bar_cur.set(0)
